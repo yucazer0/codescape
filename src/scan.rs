@@ -34,6 +34,9 @@ pub enum Lang {
     Lean,
     Markdown,
     Json,
+    /// Quint and TLA+. `x'` is the next value of `x`, so `'` is a prime and never opens a
+    /// string, as in Lean; comments are lexed as in `CLike`.
+    Spec,
 }
 
 pub struct SourceFile {
@@ -92,18 +95,22 @@ pub fn scan_repo(root: &Path) -> Vec<SourceFile> {
         if lines == 0 || lines > MAX_LINES || src.len() / lines > MAX_AVG_LINE {
             continue;
         }
-        let lang = match ext {
-            "rs" => Lang::Rust,
-            "py" | "sh" | "toml" | "yml" | "yaml" | "jl" | "just" => Lang::Hash,
-            "lean" => Lang::Lean,
-            "md" => Lang::Markdown,
-            "json" => Lang::Json,
-            _ if base == "justfile" || base == "Dockerfile" => Lang::Hash,
-            _ => Lang::CLike,
-        };
-        files.push(classify(rel.to_string(), &src, lang));
+        files.push(classify(rel.to_string(), &src, lang_of(ext, base)));
     }
     files
+}
+
+fn lang_of(ext: &str, base: &str) -> Lang {
+    match ext {
+        "rs" => Lang::Rust,
+        "py" | "sh" | "toml" | "yml" | "yaml" | "jl" | "just" => Lang::Hash,
+        "lean" => Lang::Lean,
+        "md" => Lang::Markdown,
+        "json" => Lang::Json,
+        "qnt" | "tla" => Lang::Spec,
+        _ if base == "justfile" || base == "Dockerfile" => Lang::Hash,
+        _ => Lang::CLike,
+    }
 }
 
 fn skip_path(rel: &str) -> bool {
@@ -313,7 +320,7 @@ fn lex(t: &[u8], lang: Lang) -> Vec<u8> {
             continue;
         }
         let block = match lang {
-            Lang::CLike | Lang::Rust => at(i, b"/*").then_some(&b"*/"[..]),
+            Lang::CLike | Lang::Rust | Lang::Spec => at(i, b"/*").then_some(&b"*/"[..]),
             Lang::Lean => at(i, b"/-").then_some(&b"-/"[..]),
             _ => None,
         };
@@ -344,7 +351,7 @@ fn lex(t: &[u8], lang: Lang) -> Vec<u8> {
         }
         let quote = c == b'"'
             || c == b'`'
-            || (c == b'\'' && lang != Lang::Rust && lang != Lang::Lean)
+            || (c == b'\'' && !matches!(lang, Lang::Rust | Lang::Lean | Lang::Spec))
             || (c == b'\''
                 && lang == Lang::Rust
                 && i + 2 < n
@@ -463,5 +470,33 @@ fn lex_markdown(t: &[u8], cls: &mut [u8]) {
             };
         }
         s = e + 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The classes a file named `name` holding `src` lexes to, with the language
+    /// `scan_repo` picks for that name.
+    fn classes(name: &str, src: &str) -> Vec<u8> {
+        let ext = name.rsplit('.').next().unwrap_or("");
+        classify(name.to_string(), src, lang_of(ext, name)).class
+    }
+
+    #[test]
+    fn a_quint_or_tla_prime_does_not_open_a_string() {
+        let src = "Next == x' = x + 1 and y' = y";
+        for name in ["spec.qnt", "Spec.tla"] {
+            let cls = classes(name, src);
+            assert!(!cls.contains(&C_STRING), "{name}: {cls:?}");
+            assert_eq!(cls[src.find('+').unwrap()], C_PUNCT, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_single_quote_still_opens_a_string_in_c_like_files() {
+        let src = "x = 'y';";
+        assert_eq!(classes("a.js", src)[src.find('y').unwrap()], C_STRING);
     }
 }
